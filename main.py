@@ -1,293 +1,118 @@
-import json
-from datetime import datetime
-import os
+from fastapi import FastAPI, Depends, HTTPException, Query
+from sqlalchemy.orm import Session
+from typing import Literal
+
+import models
+import crud
+from database import SessionLocal, engine
+from schemas import TaskCreate, TaskResponse, SummaryResponse
+
+# Create tables on startup
+models.Base.metadata.create_all(bind=engine)
+
+app = FastAPI(title="Task Manager API")
 
 
-class Task:
-    def __init__(self, name, deadline=None, priority="Medium", status="Pending",
-                 created_at=None, completed_at=None):
-
-        self.name = name
-        self.deadline = deadline
-        self.priority = priority
-        self.status = status
-        self.created_at = created_at or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        self.completed_at = completed_at
-
-    def mark_completed(self):
-        if self.status == "Completed":
-            print("Task is already completed.")
-            return False
-        self.status = "Completed"
-        self.completed_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        return True
-
-    def is_overdue(self):
-        """Check if a pending task is past its deadline."""
-        if self.deadline and self.status == "Pending":
-            return datetime.strptime(self.deadline, "%Y-%m-%d") < datetime.now()
-        return False
-
-    def to_dict(self):
-        return {
-            "name": self.name,
-            "status": self.status,
-            "priority": self.priority,
-            "deadline": self.deadline,
-            "created_at": self.created_at,
-            "completed_at": self.completed_at
-        }
+# ── DB Dependency ─────────────────────────────────────────────────────────────
 
 
-# Priority ordering for sorting
-PRIORITY_ORDER = {"High": 0, "Medium": 1, "Low": 2}
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
 
 
-class TaskManager:
-    def __init__(self, filename="tasks.json"):
-        # BUG FIX 1: The absolute path was computed but then immediately
-        # overwritten by the raw filename. Now we keep the absolute path.
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-        self.filename = os.path.join(base_dir, filename)
-
-        self.tasks = []
-        self.load_tasks()
-
-    def load_tasks(self):
-        try:
-            with open(self.filename, "r") as file:
-                data = json.load(file)
-                self.tasks = [
-                    Task(
-                        task["name"],
-                        task.get("deadline"),
-                        task.get("priority", "Medium"),  # Backward-compatible default
-                        task["status"],
-                        task.get("created_at"),
-                        task.get("completed_at")
-                    )
-                    for task in data
-                ]
-        except FileNotFoundError:
-            self.tasks = []
-
-    def save_tasks(self):
-        with open(self.filename, "w") as file:
-            json.dump([task.to_dict() for task in self.tasks], file, indent=4)
-
-    def _pick_task(self, prompt="Enter task number: "):
-        """Shared helper: show tasks, get a valid index, return it (0-based) or None."""
-        self.view_tasks()
-        if not self.tasks:
-            return None
-        try:
-            num = int(input(prompt)) - 1
-            if num < 0 or num >= len(self.tasks):
-                print("Invalid task number.")
-                return None
-            return num
-        except ValueError:
-            print("Please enter a valid number.")
-            return None
-
-    def add_task(self):
-        name = input("Enter task: ").strip()
-
-        if not name:
-            print("Task name cannot be empty.")
-            return
-
-        # BUG FIX 3: Warn the user if a task with the same name already exists
-        duplicate = next((t for t in self.tasks if t.name.lower() == name.lower()), None)
-        if duplicate:
-            confirm = input(
-                f"A task named '{duplicate.name}' already exists (status: {duplicate.status}). "
-                "Add anyway? (y/n): "
-            ).strip().lower()
-            if confirm != "y":
-                print("Task not added.")
-                return
-
-        deadline = input("Enter deadline (YYYY-MM-DD) or press Enter to skip: ").strip()
-        if deadline == "":
-            deadline = None
-        else:
-            try:
-                datetime.strptime(deadline, "%Y-%m-%d")
-            except ValueError:
-                print("Invalid date format. Please use YYYY-MM-DD. Task not added.")
-                return
-
-        print("Select priority:")
-        print("  1. High")
-        print("  2. Medium (default)")
-        print("  3. Low")
-        priority_choice = input("Choose (1/2/3) or press Enter for Medium: ").strip()
-        priority_map = {"1": "High", "2": "Medium", "3": "Low"}
-        priority = priority_map.get(priority_choice, "Medium")
-
-        task = Task(name, deadline, priority)
-        self.tasks.append(task)
-        self.save_tasks()
-        print(f"Task '{name}' added successfully! (Priority: {priority})")
-
-    def view_tasks(self, tasks=None, show_index=True):
-        """Display tasks. Accepts an optional pre-filtered list."""
-        display = tasks if tasks is not None else self.tasks
-
-        if not display:
-            print("No tasks available.")
-            return
-
-        print("\nYour Tasks:\n")
-        for i, task in enumerate(display, start=1):
-            overdue_tag = " ⚠ OVERDUE" if task.is_overdue() else ""
-            index_prefix = f"{i}. " if show_index else "   "
-            print(f"{index_prefix}{task.name}  [{task.priority} priority]{overdue_tag}")
-            print(f"   Status: {task.status}")
-            print(f"   Created: {task.created_at}")
-            if task.deadline:
-                print(f"   Deadline: {task.deadline}")
-            if task.completed_at:
-                print(f"   Completed: {task.completed_at}")
-            print()
-
-    def complete_task(self):
-        num = self._pick_task("Enter task number to complete: ")
-        if num is None:
-            return
-
-        # BUG FIX 2: Only print "Task completed!" when mark_completed actually succeeds
-        if self.tasks[num].mark_completed():
-            self.save_tasks()
-            print("Task marked as completed!")
-
-    def delete_task(self):
-        num = self._pick_task("Enter task number to delete: ")
-        if num is None:
-            return
-
-        confirm = input(f"Delete '{self.tasks[num].name}'? (y/n): ").strip().lower()
-        if confirm != "y":
-            print("Deletion cancelled.")
-            return
-
-        removed = self.tasks.pop(num)
-        self.save_tasks()
-        print(f"Deleted task: '{removed.name}'")
-
-    def filter_tasks(self):
-        """Let the user filter tasks by status or priority."""
-        print("\nFilter by:")
-        print("  1. Status  (Pending / Completed)")
-        print("  2. Priority (High / Medium / Low)")
-        print("  3. Overdue tasks")
-        choice = input("Choose (1/2/3): ").strip()
-
-        if choice == "1":
-            status = input("Enter status (Pending/Completed): ").strip().capitalize()
-            filtered = [t for t in self.tasks if t.status == status]
-            self.view_tasks(filtered)
-
-        elif choice == "2":
-            priority = input("Enter priority (High/Medium/Low): ").strip().capitalize()
-            filtered = [t for t in self.tasks if t.priority == priority]
-            self.view_tasks(filtered)
-
-        elif choice == "3":
-            filtered = [t for t in self.tasks if t.is_overdue()]
-            if not filtered:
-                print("No overdue tasks.")
-            else:
-                self.view_tasks(filtered)
-        else:
-            print("Invalid choice.")
-
-    def sort_tasks(self):
-        """Sort task list in-place and display sorted result."""
-        print("\nSort by:")
-        print("  1. Priority  (High → Low)")
-        print("  2. Deadline  (earliest first)")
-        print("  3. Status    (Pending first)")
-        choice = input("Choose (1/2/3): ").strip()
-
-        if choice == "1":
-            self.tasks.sort(key=lambda t: PRIORITY_ORDER.get(t.priority, 1))
-            print("Tasks sorted by priority.")
-
-        elif choice == "2":
-            # Tasks without deadlines go to the end
-            self.tasks.sort(key=lambda t: (t.deadline is None, t.deadline or ""))
-            print("Tasks sorted by deadline.")
-
-        elif choice == "3":
-            self.tasks.sort(key=lambda t: (t.status == "Completed"))
-            print("Tasks sorted by status.")
-        else:
-            print("Invalid choice.")
-            return
-
-        self.save_tasks()
-        self.view_tasks()
-
-    def show_summary(self):
-        """Print a quick stats summary."""
-        total = len(self.tasks)
-        if total == 0:
-            print("No tasks yet.")
-            return
-        completed = sum(1 for t in self.tasks if t.status == "Completed")
-        pending = total - completed
-        overdue = sum(1 for t in self.tasks if t.is_overdue())
-        by_priority = {p: sum(1 for t in self.tasks if t.priority == p)
-                       for p in ("High", "Medium", "Low")}
-
-        print("\n===== SUMMARY =====")
-        print(f"Total tasks : {total}")
-        print(f"Completed   : {completed}")
-        print(f"Pending     : {pending}")
-        print(f"Overdue     : {overdue}")
-        print(f"High        : {by_priority['High']}")
-        print(f"Medium      : {by_priority['Medium']}")
-        print(f"Low         : {by_priority['Low']}")
+# ── Routes ────────────────────────────────────────────────────────────────────
 
 
-def menu():
-    manager = TaskManager()
-
-    while True:
-        print("\n===== TASK MANAGER =====")
-        print("1. Add Task")
-        print("2. View Tasks")
-        print("3. Complete Task")
-        print("4. Delete Task")
-        print("5. Filter Tasks")
-        print("6. Sort Tasks")
-        print("7. Summary")
-        print("8. Exit")
-
-        choice = input("Choose option: ").strip()
-
-        if choice == "1":
-            manager.add_task()
-        elif choice == "2":
-            manager.view_tasks()
-        elif choice == "3":
-            manager.complete_task()
-        elif choice == "4":
-            manager.delete_task()
-        elif choice == "5":
-            manager.filter_tasks()
-        elif choice == "6":
-            manager.sort_tasks()
-        elif choice == "7":
-            manager.show_summary()
-        elif choice == "8":
-            print("Goodbye!")
-            break
-        else:
-            print("Invalid option. Please choose 1-8.")
+@app.post("/tasks", response_model=TaskResponse, status_code=201)
+def create_task(task: TaskCreate, db: Session = Depends(get_db)):
+    """Add a new task."""
+    return crud.create_task(db, task)
 
 
-if __name__ == "__main__":
-    menu()
+@app.get("/tasks", response_model=list[TaskResponse])
+def get_tasks(db: Session = Depends(get_db)):
+    """View all tasks."""
+    return crud.get_tasks(db)
+
+
+@app.put("/tasks/{task_id}/complete", response_model=TaskResponse)
+def complete_task(task_id: int, db: Session = Depends(get_db)):
+    """Mark a task as completed."""
+    result = crud.complete_task(db, task_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    if result.get("already_completed"):
+        raise HTTPException(status_code=400, detail="Task is already completed.")
+    return result
+
+
+@app.delete("/tasks/{task_id}", response_model=TaskResponse)
+def delete_task(task_id: int, db: Session = Depends(get_db)):
+    """Delete a task by ID."""
+    result = crud.delete_task(db, task_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    return result
+
+
+@app.get("/tasks/filter", response_model=list[TaskResponse])
+def filter_tasks(
+    by: Literal["status", "priority", "overdue"] = Query(
+        ..., description="Filter type"
+    ),
+    value: str = Query(
+        None,
+        description="Filter value: Pending|Completed for status, High|Medium|Low for priority. Not needed for overdue.",
+    ),
+    db: Session = Depends(get_db),
+):
+    """
+    Filter tasks by status, priority, or overdue.
+
+    Examples:
+    - `/tasks/filter?by=status&value=Pending`
+    - `/tasks/filter?by=priority&value=High`
+    - `/tasks/filter?by=overdue`
+    """
+    if by in ("status", "priority") and not value:
+        raise HTTPException(
+            status_code=422, detail=f"'value' is required when filtering by '{by}'."
+        )
+
+    if by == "status" and value not in ("Pending", "Completed"):
+        raise HTTPException(
+            status_code=422, detail="Status must be 'Pending' or 'Completed'."
+        )
+
+    if by == "priority" and value not in ("High", "Medium", "Low"):
+        raise HTTPException(
+            status_code=422, detail="Priority must be 'High', 'Medium', or 'Low'."
+        )
+
+    return crud.filter_tasks(db, by=by, value=value)
+
+
+@app.get("/tasks/sort", response_model=list[TaskResponse])
+def sort_tasks(
+    by: Literal["priority", "deadline", "status"] = Query(..., description="Sort type"),
+    db: Session = Depends(get_db),
+):
+    """
+    Sort tasks.
+
+    Examples:
+    - `/tasks/sort?by=priority`   → High first
+    - `/tasks/sort?by=deadline`   → Earliest first, no deadline last
+    - `/tasks/sort?by=status`     → Pending first
+    """
+    return crud.sort_tasks(db, by=by)
+
+
+@app.get("/tasks/summary", response_model=SummaryResponse)
+def get_summary(db: Session = Depends(get_db)):
+    """Get task statistics summary."""
+    return crud.get_summary(db)
